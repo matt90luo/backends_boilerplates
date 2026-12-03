@@ -24,12 +24,14 @@ class PyJWTTokenService:
         self,
         *,
         secret_key: str,
+        hmac_secret: str | None = None,
         algorithm: str = "HS256",
         issuer: str = "tinysaas",
         audience: str = "tinysaas-clients",
         access_token_ttl_seconds: int = 900,
     ) -> None:
         self._secret_key = secret_key
+        self._hmac_secret = hmac_secret or secret_key
         self._algorithm = algorithm
         self._issuer = issuer
         self._audience = audience
@@ -86,5 +88,5 @@ class PyJWTTokenService:
     def hash_token(self, token: str) -> str:
         """Deterministic digest (HMAC-SHA256) so tokens are never stored raw."""
         return hmac.new(
-            self._secret_key.encode("utf-8"), token.encode("utf-8"), hashlib.sha256
+            self._hmac_secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256
         ).hexdigest()

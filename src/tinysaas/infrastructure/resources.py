@@ -74,8 +74,10 @@ class Resources:
         await self.redis.aclose()
 
     def readiness_probes(self) -> list[ReadinessProbe]:
-        return [
+        probes: list[ReadinessProbe] = [
             PostgresProbe(self.postgres),
             RedisProbe(self.redis),
-            StorageProbe(self.s3),
         ]
+        if self.settings.storage_backend == "s3":
+            probes.append(StorageProbe(self.s3))
+        return probes

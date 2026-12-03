@@ -10,14 +10,19 @@ API_KEY_HEADER = "X-API-Key"
 
 
 def client_ip(request: Request, *, trusted_proxies: list[str]) -> str:
-    """Resolve the client address, honouring X-Forwarded-For only when trusted."""
+    """Resolve the client address, walking X-Forwarded-For right-to-left past trusted proxies."""
     peer = request.client.host if request.client else "unknown"
-    if not trusted_proxies or peer not in trusted_proxies:
+    trusted = set(trusted_proxies)
+    if not trusted or peer not in trusted:
         return peer
     forwarded = request.headers.get("X-Forwarded-For", "")
     if not forwarded:
         return peer
-    return forwarded.split(",")[0].strip() or peer
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for hop in reversed(hops):
+        if hop not in trusted:
+            return hop
+    return hops[0] if hops else peer
 
 
 def extract_credentials(request: Request, *, trusted_proxies: list[str]) -> Credentials | None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
@@ -19,8 +20,10 @@ from tinysaas.application.dto.commands import (
 )
 from tinysaas.application.dto.common import Page
 from tinysaas.application.errors import (
+    IdempotencyConflict,
     InvalidPaymentEvent,
     PackageNotFound,
+    PaymentConfigurationError,
     TopUpNotFound,
     UserNotFound,
 )
@@ -63,8 +66,10 @@ class GetWalletUseCase:
 
     async def execute(self, principal: Principal) -> WalletView:
         async with self._uow_factory() as uow:
-            wallet = await ensure_wallet(uow, principal.user_id, now=self._clock.now())
-            await uow.commit()
+            wallet = await uow.wallets.get(principal.user_id)
+            if wallet is None:
+                wallet = await ensure_wallet(uow, principal.user_id, now=self._clock.now())
+                await uow.commit()
         return WalletView.from_wallet(wallet)
 
 
@@ -125,6 +130,11 @@ class StartTopUpUseCase:
                 now=now,
             )
             topup, _ = await uow.topups.add_or_get(proposed)
+            if topup.package_slug != package.slug:
+                raise IdempotencyConflict(
+                    "相同 Idempotency-Key 已用于其它充值套餐",
+                    details={"topup_id": str(topup.id), "package_slug": topup.package_slug},
+                )
             await uow.commit()
 
         if topup.checkout_url:
@@ -137,6 +147,10 @@ class StartTopUpUseCase:
                 package_slug=package.slug,
                 configured_minor=topup.amount_minor,
                 stripe_minor=price.amount_minor,
+            )
+            raise PaymentConfigurationError(
+                "套餐配置价格与 Stripe 价格不一致，请联系管理员",
+                details={"package_slug": package.slug},
             )
         session = await self._gateway.create_checkout_session(
             package=package,
@@ -209,7 +223,7 @@ class HandleTopUpWebhookUseCase:
             )
             if not fresh:
                 return False
-            topup = await uow.topups.get(event.topup_id)
+            topup = await uow.topups.get_for_update(event.topup_id)
             if topup is None:
                 raise InvalidPaymentEvent("Stripe 事件引用了未知的充值单")
             if topup.checkout_session_id and topup.checkout_session_id != event.checkout_session_id:
@@ -243,18 +257,21 @@ class HandleTopUpWebhookUseCase:
         self, email: str, credits: int, amount_minor: int, currency: str
     ) -> None:
         try:
-            await self._mailer.send(
-                EmailMessage(
-                    to=email,
-                    subject=f"充值成功 · {self._options.notification.app_name}",
-                    template="credit_receipt",
-                    context={
-                        "app_name": self._options.notification.app_name,
-                        "support_email": self._options.notification.support_email,
-                        "credits": credits,
-                        "amount": f"{amount_minor / 100:.2f} {currency.upper()}",
-                    },
-                )
+            await asyncio.wait_for(
+                self._mailer.send(
+                    EmailMessage(
+                        to=email,
+                        subject=f"充值成功 · {self._options.notification.app_name}",
+                        template="credit_receipt",
+                        context={
+                            "app_name": self._options.notification.app_name,
+                            "support_email": self._options.notification.support_email,
+                            "credits": credits,
+                            "amount": f"{amount_minor / 100:.2f} {currency.upper()}",
+                        },
+                    )
+                ),
+                timeout=5.0,
             )
         except Exception as error:  # pragma: no cover - delivery is best effort
             self._logger.warning(

@@ -26,16 +26,18 @@ class HashedApiKeyService:
 
     def generate(self) -> ApiKeyMaterial:
         lookup = secrets.token_hex(_PREFIX_BYTES)
-        secret = secrets.token_urlsafe(_SECRET_BYTES)
+        secret = secrets.token_hex(_SECRET_BYTES)
         plaintext = f"{self._prefix}_{lookup}_{secret}"
         return ApiKeyMaterial(plaintext=plaintext, prefix=lookup, key_hash=self.hash(plaintext))
 
     def hash(self, plaintext: str) -> str:
-        return hashlib.sha256(f"{self._salt}{plaintext}".encode()).hexdigest()
+        return hmac.new(
+            self._salt.encode("utf-8"), plaintext.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def prefix_of(self, plaintext: str) -> str:
-        parts = plaintext.split("_")
-        if len(parts) != _PARTS:
+        parts = plaintext.split("_", 2)
+        if len(parts) != _PARTS or parts[0] != self._prefix or not parts[1] or not parts[2]:
             return ""
         return parts[1]
 

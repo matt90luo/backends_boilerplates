@@ -31,7 +31,14 @@ class Mailer(Protocol):
 
 # --- object storage --------------------------------------------------------
 class ObjectStorage(Protocol):
-    async def presign_put(self, *, key: str, content_type: str, expires_in: int) -> str: ...
+    async def presign_put(
+        self,
+        *,
+        key: str,
+        content_type: str,
+        expires_in: int,
+        content_length: int | None = None,
+    ) -> str: ...
 
     async def presign_get(
         self, *, key: str, expires_in: int, download_name: str | None = None

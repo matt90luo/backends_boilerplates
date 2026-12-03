@@ -12,7 +12,7 @@ import base64
 from typing import Any
 from uuid import UUID
 
-from arq import func
+from arq import cron, func
 from arq.connections import RedisSettings
 from arq.worker import Worker
 
@@ -51,27 +51,39 @@ async def execute_service_task(ctx: dict[str, Any], payload: dict[str, Any]) -> 
     return view.status.value
 
 
+async def reap_stale_invocations(ctx: dict[str, Any]) -> int:
+    """Refund credits for invocations stuck in progress beyond their timeout."""
+    container: Container = ctx["container"]
+    use_case = container.reap_stale_invocations_use_case()
+    return await use_case.execute()
+
+
+_JOB_TIMEOUT_SECONDS = 660
+
+
 def create_worker() -> Worker:
     settings = get_settings()
     return Worker(
-        functions=[func(execute_service_task, name=TASK_NAME, timeout=300)],
+        functions=[func(execute_service_task, name=TASK_NAME, timeout=_JOB_TIMEOUT_SECONDS)],
+        cron_jobs=[cron(reap_stale_invocations, minute=None)],
         redis_settings=RedisSettings.from_dsn(settings.redis_url),
         on_startup=startup,
         on_shutdown=shutdown,
         max_jobs=10,
-        job_timeout=300,
+        job_timeout=_JOB_TIMEOUT_SECONDS,
     )
 
 
 class WorkerSettings:
     """arq CLI entry point (``arq tinysaas.worker.WorkerSettings``)."""
 
-    functions = [func(execute_service_task, name=TASK_NAME, timeout=300)]
+    functions = [func(execute_service_task, name=TASK_NAME, timeout=_JOB_TIMEOUT_SECONDS)]
+    cron_jobs = [cron(reap_stale_invocations, minute=None)]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     on_startup = startup
     on_shutdown = shutdown
     max_jobs = 10
-    job_timeout = 300
+    job_timeout=_JOB_TIMEOUT_SECONDS
 
 
 if __name__ == "__main__":  # pragma: no cover - manual entry point

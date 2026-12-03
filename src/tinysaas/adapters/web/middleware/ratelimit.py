@@ -113,7 +113,7 @@ class RateLimitMiddleware:
         path = scope.get("path", "")
         if not path.startswith(self._prefix):
             return None
-        suffix = path[len(self._prefix) :]
+        suffix = path[len(self._prefix) :].rstrip("/")
         for rule in self._rules:
             if rule.suffix.endswith("/"):
                 if suffix.startswith(rule.suffix) and suffix.endswith(("/execute", "/tasks")):

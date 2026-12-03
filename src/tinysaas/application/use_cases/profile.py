@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import anyio.to_thread
+
 from tinysaas.application.dto.commands import ChangePasswordCommand, UpdateProfileCommand
 from tinysaas.application.dto.identity import UserView
 from tinysaas.application.errors import InvalidCredentials, UserNotFound
@@ -32,9 +34,14 @@ class UpdateProfileUseCase:
 
     async def execute(self, principal: Principal, command: UpdateProfileCommand) -> UserView:
         if command.avatar_key is not None:
-            expected_prefix = f"users/{principal.user_id}/"
-            if command.avatar_key and not command.avatar_key.startswith(expected_prefix):
-                raise ValidationError("头像必须上传到自己的目录下", details={"field": "avatar_key"})
+            expected_prefix = f"users/{principal.user_id}/avatar/"
+            if command.avatar_key and (
+                not command.avatar_key.startswith(expected_prefix)
+                or ".." in command.avatar_key.split("/")
+            ):
+                raise ValidationError(
+                    "头像必须上传到自己的头像目录下", details={"field": "avatar_key"}
+                )
         async with self._uow_factory() as uow:
             user = await uow.users.get(principal.user_id)
             if user is None:
@@ -70,9 +77,14 @@ class ChangePasswordUseCase:
             user = await uow.users.get(principal.user_id)
             if user is None:
                 raise UserNotFound("用户不存在")
-            if not self._password_hasher.verify(user.password_hash, command.current_password):
+            if not await anyio.to_thread.run_sync(
+                self._password_hasher.verify, user.password_hash, command.current_password
+            ):
                 raise InvalidCredentials("当前密码不正确")
-            user.change_password_hash(self._password_hasher.hash(command.new_password), now=now)
+            new_hash = await anyio.to_thread.run_sync(
+                self._password_hasher.hash, command.new_password
+            )
+            user.change_password_hash(new_hash, now=now)
             await uow.users.update(user)
             await uow.refresh_tokens.revoke_all_for_user(user.id, now=now)
             await uow.commit()

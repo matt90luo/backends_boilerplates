@@ -29,9 +29,13 @@ class InvocationView:
     error_message: str | None
     created_at: datetime
     finished_at: datetime | None
+    response_body: str | None = None
+    response_content_type: str | None = None
 
     @classmethod
-    def from_invocation(cls, invocation: Invocation) -> InvocationView:
+    def from_invocation(
+        cls, invocation: Invocation, *, include_response: bool = False
+    ) -> InvocationView:
         return cls(
             id=invocation.id,
             request_id=invocation.request_id,
@@ -48,6 +52,8 @@ class InvocationView:
             error_message=invocation.error_message,
             created_at=invocation.created_at,
             finished_at=invocation.finished_at,
+            response_body=invocation.response_body if include_response else None,
+            response_content_type=invocation.response_content_type if include_response else None,
         )
 
 

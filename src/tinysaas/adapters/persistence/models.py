@@ -8,6 +8,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -57,6 +58,11 @@ class WalletRow(Base):
     reserved: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
+    __table_args__ = (
+        CheckConstraint("balance >= 0", name="ck_wallets_balance_non_negative"),
+        CheckConstraint("reserved >= 0", name="ck_wallets_reserved_non_negative"),
+    )
+
 
 class CreditLedgerRow(Base):
     __tablename__ = "credit_ledger"
@@ -73,7 +79,10 @@ class CreditLedgerRow(Base):
     reason: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
-    __table_args__ = (Index("ix_credit_ledger_user_created", "user_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_credit_ledger_user_created", "user_id", "created_at"),
+        Index("ix_credit_ledger_invocation", "invocation_id"),
+    )
 
 
 class CreditPackageRow(Base):
@@ -139,6 +148,7 @@ class InvocationRow(Base):
         UniqueConstraint("user_id", "idempotency_key", name="uq_invocations_user_idempotency"),
         Index("ix_invocations_user_created", "user_id", "created_at"),
         Index("ix_invocations_created", "created_at"),
+        Index("ix_invocations_status_created", "status", "created_at"),
     )
 
 

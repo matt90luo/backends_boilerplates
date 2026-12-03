@@ -29,10 +29,8 @@ class ListUsersUseCase:
             users, total = await uow.users.list(
                 limit=query.limit, offset=query.offset, search=query.search
             )
-            views: list[AdminUserView] = []
-            for user in users:
-                wallet = await uow.wallets.get(user.id)
-                views.append(_to_admin_view(user, wallet))
+            wallets = await uow.wallets.get_many([user.id for user in users])
+            views = [_to_admin_view(user, wallets.get(user.id)) for user in users]
         return Page(items=views, total=total, limit=query.limit, offset=query.offset)
 
 

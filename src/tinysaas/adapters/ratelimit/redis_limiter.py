@@ -5,8 +5,11 @@ from __future__ import annotations
 import secrets
 
 import redis.asyncio as redis
+import structlog
 
 from tinysaas.application.ports.external import RateLimitDecision
+
+logger = structlog.get_logger("tinysaas.ratelimit")
 
 # KEYS[1] = bucket key
 # ARGV[1] = window in milliseconds, ARGV[2] = limit, ARGV[3] = unique member
@@ -53,8 +56,10 @@ class RedisRateLimiter:
                 keys=[f"ratelimit:{key}"],
                 args=[window_seconds * 1000, limit, secrets.token_hex(8)],
             )
-        except Exception:
-            # Fail open: a broken Redis must not take the whole API down.
+        except Exception as error:
+            # Fail open: a broken Redis must not take the whole API down,
+            # but always emit a warning so operators notice degraded protection.
+            logger.warning("rate_limiter_unavailable", key=key, error=str(error))
             return RateLimitDecision(
                 allowed=True, limit=limit, remaining=limit, retry_after_seconds=0
             )

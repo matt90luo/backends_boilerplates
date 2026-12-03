@@ -32,6 +32,13 @@ from tinysaas.domain.invocation.invocation import InvocationStatus
 router = APIRouter(tags=["services"])
 
 
+def _public_service(item: object, *, principal: Principal) -> ServicePayload:
+    payload = ServicePayload.model_validate(item)
+    if not principal.is_admin:
+        payload = payload.model_copy(update={"upstream_url": None})
+    return payload
+
+
 @router.get("/services", response_model=Envelope[PagePayload[ServicePayload]])
 @inject
 async def list_services(
@@ -49,7 +56,7 @@ async def list_services(
         ),
     )
     payload = PagePayload[ServicePayload](
-        items=[ServicePayload.model_validate(item) for item in page.items],
+        items=[_public_service(item, principal=principal) for item in page.items],
         total=page.total,
         limit=page.limit,
         offset=page.offset,
@@ -66,7 +73,7 @@ async def get_service(
     request_id: str = Depends(get_request_id),
 ) -> Envelope[ServicePayload]:
     service = await use_case.execute(principal, slug)
-    return ok(ServicePayload.model_validate(service), request_id=request_id)
+    return ok(_public_service(service, principal=principal), request_id=request_id)
 
 
 @router.post(

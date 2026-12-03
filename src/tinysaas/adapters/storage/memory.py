@@ -14,9 +14,18 @@ class InMemoryObjectStorage:
         self._objects: dict[str, bytes] = {}
         self._keys: set[str] = set()
 
-    async def presign_put(self, *, key: str, content_type: str, expires_in: int) -> str:
+    async def presign_put(
+        self,
+        *,
+        key: str,
+        content_type: str,
+        expires_in: int,
+        content_length: int | None = None,
+    ) -> str:
         self._keys.add(key)
-        return self._url("put", key, expires_in, content_type=content_type)
+        return self._url(
+            "put", key, expires_in, content_type=content_type, content_length=content_length
+        )
 
     async def presign_get(
         self, *, key: str, expires_in: int, download_name: str | None = None

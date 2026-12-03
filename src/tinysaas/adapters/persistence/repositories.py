@@ -11,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -27,6 +28,11 @@ from tinysaas.adapters.persistence.models import (
     TopUpRow,
     UserRow,
     WalletRow,
+)
+from tinysaas.application.errors import (
+    EmailAlreadyRegistered,
+    IdempotencyConflict,
+    ServiceSlugTaken,
 )
 from tinysaas.domain.billing.credits import CreditKind, CreditLedgerEntry
 from tinysaas.domain.billing.package import CreditPackage
@@ -46,7 +52,10 @@ class SqlAlchemyUserRepository:
 
     async def add(self, user: User) -> None:
         self._session.add(m.new_user_row(user))
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as error:
+            raise EmailAlreadyRegistered("该邮箱已注册", details={"field": "email"}) from error
 
     async def update(self, user: User) -> None:
         row = await self._session.get(UserRow, user.id)
@@ -68,11 +77,18 @@ class SqlAlchemyUserRepository:
     ) -> tuple[list[User], int]:
         criteria = []
         if search:
-            pattern = f"%{search.strip().lower()}%"
+            escaped = (
+                search.strip()
+                .lower()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
             criteria.append(
                 or_(
-                    func.lower(UserRow.email).like(pattern),
-                    func.lower(func.coalesce(UserRow.display_name, "")).like(pattern),
+                    func.lower(UserRow.email).like(pattern, escape="\\"),
+                    func.lower(func.coalesce(UserRow.display_name, "")).like(pattern, escape="\\"),
                 )
             )
         total = await self._session.scalar(
@@ -106,6 +122,14 @@ class SqlAlchemyWalletRepository:
     async def get(self, user_id: UUID) -> Wallet | None:
         row = await self._session.get(WalletRow, user_id)
         return m.to_wallet(row) if row is not None else None
+
+    async def get_many(self, user_ids: list[UUID]) -> dict[UUID, Wallet]:
+        if not user_ids:
+            return {}
+        rows = await self._session.scalars(
+            select(WalletRow).where(WalletRow.user_id.in_(user_ids))
+        )
+        return {row.user_id: m.to_wallet(row) for row in rows}
 
     async def get_for_update(self, user_id: UUID) -> Wallet | None:
         row = await self._session.scalar(
@@ -186,7 +210,10 @@ class SqlAlchemyServiceRepository:
 
     async def add(self, service: Service) -> None:
         self._session.add(m.new_service_row(service))
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as error:
+            raise ServiceSlugTaken("该 slug 已被占用", details={"field": "slug"}) from error
 
     async def update(self, service: Service) -> None:
         row = await self._session.get(ServiceRow, service.id)
@@ -226,7 +253,10 @@ class SqlAlchemyInvocationRepository:
 
     async def add(self, invocation: Invocation) -> None:
         self._session.add(m.new_invocation_row(invocation))
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as error:
+            raise IdempotencyConflict("相同 Idempotency-Key 的调用已存在") from error
 
     async def update(self, invocation: Invocation) -> None:
         row = await self._session.get(InvocationRow, invocation.id)
@@ -238,6 +268,28 @@ class SqlAlchemyInvocationRepository:
     async def get(self, invocation_id: UUID) -> Invocation | None:
         row = await self._session.get(InvocationRow, invocation_id)
         return m.to_invocation(row) if row is not None else None
+
+    async def get_for_update(self, invocation_id: UUID) -> Invocation | None:
+        row = await self._session.scalar(
+            select(InvocationRow).where(InvocationRow.id == invocation_id).with_for_update()
+        )
+        return m.to_invocation(row) if row is not None else None
+
+    async def list_stale_in_progress(
+        self, *, before: datetime, limit: int = 100
+    ) -> list[Invocation]:
+        active = (
+            InvocationStatus.PENDING.value,
+            InvocationStatus.QUEUED.value,
+            InvocationStatus.RUNNING.value,
+        )
+        rows = await self._session.scalars(
+            select(InvocationRow)
+            .where(InvocationRow.status.in_(active), InvocationRow.created_at <= before)
+            .order_by(InvocationRow.created_at.asc())
+            .limit(limit)
+        )
+        return [m.to_invocation(row) for row in rows]
 
     async def get_by_idempotency_key(
         self, user_id: UUID, idempotency_key: str
@@ -363,6 +415,12 @@ class SqlAlchemyTopUpRepository:
         row = await self._session.get(TopUpRow, topup_id)
         return m.to_topup(row) if row is not None else None
 
+    async def get_for_update(self, topup_id: UUID) -> TopUp | None:
+        row = await self._session.scalar(
+            select(TopUpRow).where(TopUpRow.id == topup_id).with_for_update()
+        )
+        return m.to_topup(row) if row is not None else None
+
     async def get_by_idempotency_key(self, user_id: UUID, idempotency_key: str) -> TopUp | None:
         row = await self._session.scalar(
             select(TopUpRow).where(
@@ -396,6 +454,14 @@ class SqlAlchemyRefreshTokenRepository:
     async def get_by_hash(self, token_hash: str) -> RefreshToken | None:
         row = await self._session.scalar(
             select(RefreshTokenRow).where(RefreshTokenRow.token_hash == token_hash)
+        )
+        return m.to_refresh_token(row) if row is not None else None
+
+    async def get_by_hash_for_update(self, token_hash: str) -> RefreshToken | None:
+        row = await self._session.scalar(
+            select(RefreshTokenRow)
+            .where(RefreshTokenRow.token_hash == token_hash)
+            .with_for_update()
         )
         return m.to_refresh_token(row) if row is not None else None
 
@@ -485,6 +551,14 @@ class SqlAlchemyOneTimeTokenRepository:
     async def get_by_hash(self, token_hash: str) -> OneTimeToken | None:
         row = await self._session.scalar(
             select(OneTimeTokenRow).where(OneTimeTokenRow.token_hash == token_hash)
+        )
+        return m.to_one_time_token(row) if row is not None else None
+
+    async def get_by_hash_for_update(self, token_hash: str) -> OneTimeToken | None:
+        row = await self._session.scalar(
+            select(OneTimeTokenRow)
+            .where(OneTimeTokenRow.token_hash == token_hash)
+            .with_for_update()
         )
         return m.to_one_time_token(row) if row is not None else None
 

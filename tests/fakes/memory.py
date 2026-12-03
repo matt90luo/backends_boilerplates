@@ -101,6 +101,13 @@ class MemoryWalletRepository:
         wallet = self._store.wallets.get(user_id)
         return deepcopy(wallet) if wallet else None
 
+    async def get_many(self, user_ids: list[UUID]) -> dict[UUID, Wallet]:
+        return {
+            user_id: deepcopy(self._store.wallets[user_id])
+            for user_id in user_ids
+            if user_id in self._store.wallets
+        }
+
     async def get_for_update(self, user_id: UUID) -> Wallet | None:
         return await self.get(user_id)
 
@@ -191,6 +198,20 @@ class MemoryInvocationRepository:
         invocation = self._store.invocations.get(invocation_id)
         return deepcopy(invocation) if invocation else None
 
+    async def get_for_update(self, invocation_id: UUID) -> Invocation | None:
+        return await self.get(invocation_id)
+
+    async def list_stale_in_progress(
+        self, *, before: datetime, limit: int = 100
+    ) -> list[Invocation]:
+        rows = [
+            inv
+            for inv in self._store.invocations.values()
+            if not inv.is_terminal and inv.created_at <= before
+        ]
+        rows.sort(key=lambda inv: inv.created_at)
+        return [deepcopy(row) for row in rows[:limit]]
+
     async def get_by_idempotency_key(
         self, user_id: UUID, idempotency_key: str
     ) -> Invocation | None:
@@ -276,6 +297,9 @@ class MemoryTopUpRepository:
         topup = self._store.topups.get(topup_id)
         return deepcopy(topup) if topup else None
 
+    async def get_for_update(self, topup_id: UUID) -> TopUp | None:
+        return await self.get(topup_id)
+
     async def get_by_idempotency_key(self, user_id: UUID, idempotency_key: str) -> TopUp | None:
         for topup in self._store.topups.values():
             if topup.user_id == user_id and topup.idempotency_key == idempotency_key:
@@ -304,6 +328,9 @@ class MemoryRefreshTokenRepository:
             if token.token_hash == token_hash:
                 return deepcopy(token)
         return None
+
+    async def get_by_hash_for_update(self, token_hash: str) -> RefreshToken | None:
+        return await self.get_by_hash(token_hash)
 
     async def get(self, token_id: UUID) -> RefreshToken | None:
         token = self._store.refresh_tokens.get(token_id)
@@ -378,6 +405,9 @@ class MemoryOneTimeTokenRepository:
             if token.token_hash == token_hash:
                 return deepcopy(token)
         return None
+
+    async def get_by_hash_for_update(self, token_hash: str) -> OneTimeToken | None:
+        return await self.get_by_hash(token_hash)
 
     async def invalidate_active(self, user_id: UUID, kind: TokenKind, *, now: datetime) -> int:
         count = 0

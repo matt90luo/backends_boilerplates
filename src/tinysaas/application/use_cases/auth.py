@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from uuid import UUID
+from weakref import WeakKeyDictionary
+
+import anyio.to_thread
 
 from tinysaas.application.dto.commands import (
     Credentials,
@@ -41,6 +45,17 @@ from tinysaas.domain.identity.one_time_token import TokenKind
 from tinysaas.domain.identity.password import validate_password
 from tinysaas.domain.identity.user import User, normalize_email
 
+_DUMMY_HASHES: WeakKeyDictionary[PasswordHasher, str] = WeakKeyDictionary()
+_MAIL_SEND_TIMEOUT_SECONDS = 5.0
+
+
+def _get_dummy_hash(hasher: PasswordHasher) -> str:
+    cached = _DUMMY_HASHES.get(hasher)
+    if cached is None:
+        cached = hasher.hash("tinysaas-timing-equalizer")
+        _DUMMY_HASHES[hasher] = cached
+    return cached
+
 
 class RegisterUserUseCase:
     """Create the account, its wallet and an initial session."""
@@ -71,12 +86,13 @@ class RegisterUserUseCase:
         email = normalize_email(command.email)
         validate_password(command.password)
 
+        password_hash = await anyio.to_thread.run_sync(self._password_hasher.hash, command.password)
         async with self._uow_factory() as uow:
             if await uow.users.get_by_email(email) is not None:
                 raise EmailAlreadyRegistered("该邮箱已注册", details={"field": "email"})
             user = User.register(
                 email=email,
-                password_hash=self._password_hasher.hash(command.password),
+                password_hash=password_hash,
                 display_name=command.display_name,
                 now=now,
             )
@@ -127,7 +143,9 @@ class RegisterUserUseCase:
         ]
         for message in messages:
             try:
-                await self._mailer.send(message)
+                await asyncio.wait_for(
+                    self._mailer.send(message), timeout=_MAIL_SEND_TIMEOUT_SECONDS
+                )
             except Exception as error:  # pragma: no cover - delivery is best effort
                 self._logger.warning(
                     "email_delivery_failed",
@@ -156,16 +174,20 @@ class LoginUseCase:
         self._options = options
         self._clock = clock
         self._logger = logger
-        self._dummy_hash = password_hasher.hash("tinysaas-timing-equalizer")
 
     async def execute(self, command: LoginCommand) -> AuthSession:
         email = normalize_email(command.email)
         async with self._uow_factory() as uow:
             user = await uow.users.get_by_email(email)
             if user is None:
-                self._password_hasher.verify(self._dummy_hash, command.password)
+                dummy_hash = await anyio.to_thread.run_sync(_get_dummy_hash, self._password_hasher)
+                await anyio.to_thread.run_sync(
+                    self._password_hasher.verify, dummy_hash, command.password
+                )
                 raise InvalidCredentials("邮箱或密码不正确")
-            if not self._password_hasher.verify(user.password_hash, command.password):
+            if not await anyio.to_thread.run_sync(
+                self._password_hasher.verify, user.password_hash, command.password
+            ):
                 raise InvalidCredentials("邮箱或密码不正确")
             if not user.is_active:
                 raise UserDisabled("账号已被禁用")
@@ -204,7 +226,7 @@ class RefreshSessionUseCase:
         now = self._clock.now()
         token_hash = self._token_service.hash_token(command.refresh_token)
         async with self._uow_factory() as uow:
-            record = await uow.refresh_tokens.get_by_hash(token_hash)
+            record = await uow.refresh_tokens.get_by_hash_for_update(token_hash)
             if record is None:
                 raise InvalidToken("refresh token 无效")
             if record.is_rotated or record.is_revoked:
@@ -248,7 +270,7 @@ class LogoutUseCase:
         now = self._clock.now()
         token_hash = self._token_service.hash_token(command.refresh_token)
         async with self._uow_factory() as uow:
-            record = await uow.refresh_tokens.get_by_hash(token_hash)
+            record = await uow.refresh_tokens.get_by_hash_for_update(token_hash)
             if record is None:
                 return
             record.revoke(now=now)
@@ -395,7 +417,7 @@ class VerifyEmailUseCase:
         now = self._clock.now()
         token_hash = self._token_service.hash_token(command.token)
         async with self._uow_factory() as uow:
-            token = await uow.one_time_tokens.get_by_hash(token_hash)
+            token = await uow.one_time_tokens.get_by_hash_for_update(token_hash)
             if (
                 token is None
                 or token.kind is not TokenKind.EMAIL_VERIFICATION
@@ -450,20 +472,23 @@ class RequestPasswordResetUseCase:
             await uow.commit()
         link = self._options.session.reset_password_url(reset_token)
         try:
-            await self._mailer.send(
-                EmailMessage(
-                    to=email,
-                    subject=f"重置密码 · {self._options.notification.app_name}",
-                    template="password_reset",
-                    context={
-                        "app_name": self._options.notification.app_name,
-                        "display_name": user.display_name or user.email,
-                        "support_email": self._options.notification.support_email,
-                        "reset_url": link,
-                        "expires_in_minutes": self._options.session.password_reset_ttl_seconds
-                        // 60,
-                    },
-                )
+            await asyncio.wait_for(
+                self._mailer.send(
+                    EmailMessage(
+                        to=email,
+                        subject=f"重置密码 · {self._options.notification.app_name}",
+                        template="password_reset",
+                        context={
+                            "app_name": self._options.notification.app_name,
+                            "display_name": user.display_name or user.email,
+                            "support_email": self._options.notification.support_email,
+                            "reset_url": link,
+                            "expires_in_minutes": self._options.session.password_reset_ttl_seconds
+                            // 60,
+                        },
+                    )
+                ),
+                timeout=_MAIL_SEND_TIMEOUT_SECONDS,
             )
         except Exception as error:  # pragma: no cover - delivery is best effort
             self._logger.warning(
@@ -489,8 +514,9 @@ class ResetPasswordUseCase:
         validate_password(command.new_password)
         now = self._clock.now()
         token_hash = self._token_service.hash_token(command.token)
+        new_hash = await anyio.to_thread.run_sync(self._password_hasher.hash, command.new_password)
         async with self._uow_factory() as uow:
-            token = await uow.one_time_tokens.get_by_hash(token_hash)
+            token = await uow.one_time_tokens.get_by_hash_for_update(token_hash)
             if (
                 token is None
                 or token.kind is not TokenKind.PASSWORD_RESET
@@ -500,7 +526,7 @@ class ResetPasswordUseCase:
             user = await uow.users.get(token.user_id)
             if user is None:
                 raise UserNotFound("用户不存在")
-            user.change_password_hash(self._password_hasher.hash(command.new_password), now=now)
+            user.change_password_hash(new_hash, now=now)
             token.consume(now=now)
             await uow.users.update(user)
             await uow.one_time_tokens.update(token)

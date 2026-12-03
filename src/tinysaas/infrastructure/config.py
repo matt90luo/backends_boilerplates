@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tinysaas.application.options import (
@@ -61,6 +62,8 @@ class Settings(BaseSettings):
 
     # --- security ---
     jwt_secret_key: str = "dev-insecure-change-me-please-32-bytes-min"
+    token_hmac_secret: str = ""
+    api_key_secret: str = ""
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "tinysaas"
     jwt_audience: str = "tinysaas-clients"
@@ -116,10 +119,41 @@ class Settings(BaseSettings):
     # --- demo / seeding ---
     demo_executor_enabled: bool = True
     http_proxy_timeout_seconds: int = 60
+    http_proxy_max_request_bytes: int = 10_485_760
+    http_proxy_max_response_bytes: int = 10_485_760
+    http_proxy_allow_private_ips: bool | None = None
     admin_email: str = "admin@tinysaas.local"
     admin_password: str = "admin12345"
 
+    @model_validator(mode="after")
+    def _validate_production_security(self) -> Settings:
+        if self.environment != "production":
+            return self
+        if (
+            self.jwt_secret_key == "dev-insecure-change-me-please-32-bytes-min"
+            or len(self.jwt_secret_key) < 32
+        ):
+            raise ValueError("production 环境必须配置不少于 32 字节的强 JWT_SECRET_KEY")
+        if self.demo_executor_enabled:
+            raise ValueError("production 环境必须关闭 DEMO_EXECUTOR_ENABLED")
+        if self.refresh_transport == "cookie" and not self.refresh_cookie_secure:
+            raise ValueError("production 环境启用 cookie 模式时必须开启 REFRESH_COOKIE_SECURE")
+        return self
+
     # --- derived helpers ---------------------------------------------------
+    @property
+    def resolved_token_hmac_secret(self) -> str:
+        return self.token_hmac_secret or self.jwt_secret_key
+
+    @property
+    def resolved_api_key_secret(self) -> str:
+        return self.api_key_secret or self.jwt_secret_key
+
+    @property
+    def allow_private_upstream_ips(self) -> bool:
+        if self.http_proxy_allow_private_ips is not None:
+            return self.http_proxy_allow_private_ips
+        return self.environment in {"local", "test"}
     @property
     def cors_origins(self) -> list[str]:
         return [item.strip() for item in self.cors_allow_origins.split(",") if item.strip()]

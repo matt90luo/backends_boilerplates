@@ -143,10 +143,10 @@ Everything lives under `API_PREFIX` (`/api/v1`) except the probes.
   "details": { "required": 5, "balance": 2 }, "request_id": "..." }
 ```
 
-`X-Request-ID` is echoed on every response (and generated when absent). Two endpoints are
+`X-Request-ID` is echoed on every response (and generated when absent). One endpoint is
 intentionally not wrapped: `POST /services/{slug}/execute` returns the **upstream body**
 (a tool may return an image; billing metadata is in `X-Invocation-Id` /
-`X-Credits-Charged` / `X-Replayed`) and the provider webhook.
+`X-Credits-Charged` / `X-Replayed`).
 
 Error codes map to statuses in `adapters/web/errors.py`, e.g. `VALIDATION_ERROR` 422,
 `AUTH_*` 401, `FORBIDDEN` 403, `USER_NOT_FOUND`/`SERVICE_NOT_FOUND` 404,
@@ -269,9 +269,9 @@ Tests run inside the locked environment: `uv run pytest` (or `make test`). The A
 
 ## Deliberate v1 boundaries
 
-* **Single-tenant accounts with global roles** (`user`/`admin`). The multi-tenancy seam is
-  already there: every repository call is scoped by a `Principal` that carries `org_id`
-  (always `None` today) — add `organizations`/`memberships` when you need workspaces.
+* **Single-tenant accounts with global roles** (`user`/`admin`). `Principal` already carries
+  an `org_id` field (always `None` today) as a future seam — when you need workspaces, add
+  `organizations`/`memberships` and scope repository queries by `org_id`.
 * **Credits, not subscriptions**: Stripe is used for one-time credit purchases through
   hosted Checkout with pre-configured Prices. Recurring billing is intentionally out.
 * **No frontend**: Swagger UI (`/docs`) is the interim dashboard; the JSON contract, the

@@ -79,6 +79,7 @@ from tinysaas.application.use_cases.invocations import (
     InvocationSettlement,
     ListAllInvocationsUseCase,
     ListMyInvocationsUseCase,
+    ReapStaleInvocationsUseCase,
     RunServiceTaskUseCase,
     SubmitServiceTaskUseCase,
 )
@@ -143,6 +144,7 @@ class Container(containers.DeclarativeContainer):
     token_service = providers.Singleton(
         PyJWTTokenService,
         secret_key=settings.provided.jwt_secret_key,
+        hmac_secret=settings.provided.resolved_token_hmac_secret,
         algorithm=settings.provided.jwt_algorithm,
         issuer=settings.provided.jwt_issuer,
         audience=settings.provided.jwt_audience,
@@ -151,7 +153,7 @@ class Container(containers.DeclarativeContainer):
     api_key_service = providers.Singleton(
         HashedApiKeyService,
         prefix=settings.provided.api_key_prefix,
-        salt=settings.provided.jwt_secret_key,
+        salt=settings.provided.resolved_api_key_secret,
     )
 
     # ---- outbound adapters -------------------------------------------
@@ -184,7 +186,10 @@ class Container(containers.DeclarativeContainer):
         InProcessServiceExecutor, handlers=providers.Callable(build_demo_handlers)
     )
     proxy_executor = providers.Singleton(
-        HttpProxyServiceExecutor, http_client=resources.provided.http_client
+        HttpProxyServiceExecutor,
+        http_client=resources.provided.http_client,
+        max_response_bytes=settings.provided.http_proxy_max_response_bytes,
+        allow_private_ips=settings.provided.allow_private_upstream_ips,
     )
     executor = providers.Singleton(
         CompositeServiceExecutor,
@@ -357,6 +362,7 @@ class Container(containers.DeclarativeContainer):
         settlement=settlement,
         clock=clock,
         logger=logger,
+        max_payload_bytes=settings.provided.http_proxy_max_request_bytes,
     )
     submit_service_task_use_case = providers.Factory(
         SubmitServiceTaskUseCase,
@@ -372,6 +378,13 @@ class Container(containers.DeclarativeContainer):
         credits=credit_reservations,
         executor=executor,
         settlement=settlement,
+        clock=clock,
+        logger=logger,
+    )
+    reap_stale_invocations_use_case = providers.Factory(
+        ReapStaleInvocationsUseCase,
+        uow_factory=uow_factory,
+        credits=credit_reservations,
         clock=clock,
         logger=logger,
     )

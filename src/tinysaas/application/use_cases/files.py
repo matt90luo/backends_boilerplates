@@ -57,7 +57,10 @@ class PresignUploadUseCase:
         extension = _EXTENSIONS.get(command.content_type, "")
         key = f"users/{principal.user_id}/{command.purpose}/{uuid4().hex}{extension}"
         url = await self._storage.presign_put(
-            key=key, content_type=command.content_type, expires_in=options.presign_ttl_seconds
+            key=key,
+            content_type=command.content_type,
+            expires_in=options.presign_ttl_seconds,
+            content_length=command.size,
         )
         return PresignedUploadView(
             key=key,
@@ -86,6 +89,8 @@ class PresignDownloadUseCase:
         return PresignedDownloadView(key=query.key, url=url, expires_in=options.presign_ttl_seconds)
 
     def _ensure_owner(self, principal: Principal, key: str) -> None:
+        if not key or key.startswith("/") or "\\" in key or ".." in key.split("/"):
+            raise ValidationError("非法的对象路径", details={"field": "key"})
         if key.startswith(f"users/{principal.user_id}/"):
             return
         if principal.is_admin and self._options.upload.allow_artifact_download_for_admin:

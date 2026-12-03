@@ -28,7 +28,7 @@ class UserPayload(Payload):
 
 class AuthSessionPayload(Payload):
     access_token: str
-    refresh_token: str
+    refresh_token: str | None = None
     token_type: str
     expires_in: int
     refresh_expires_in: int
@@ -124,6 +124,8 @@ class InvocationPayload(Payload):
     upstream_status: int | None
     error_code: str | None
     error_message: str | None
+    response_body: str | None = None
+    response_content_type: str | None = None
     created_at: datetime
     finished_at: datetime | None
 

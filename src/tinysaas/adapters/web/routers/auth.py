@@ -7,6 +7,7 @@ from uuid import UUID
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, Request, Response, status
 
+from tinysaas.adapters.web.client import client_ip
 from tinysaas.adapters.web.cookies import CookiePolicy
 from tinysaas.adapters.web.deps import get_principal, get_request_id
 from tinysaas.adapters.web.schemas.envelope import Envelope, PagePayload, ok
@@ -43,6 +44,7 @@ from tinysaas.application.use_cases.auth import (
 )
 from tinysaas.containers.container import Container
 from tinysaas.domain.access.policy import Principal
+from tinysaas.infrastructure.config import Settings
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -53,6 +55,13 @@ async def optional_principal(request: Request) -> Principal | None:
     return principal
 
 
+def _session_payload(session: object, *, cookies: CookiePolicy) -> AuthSessionPayload:
+    payload = AuthSessionPayload.model_validate(session)
+    if cookies.enabled:
+        payload = payload.model_copy(update={"refresh_token": None})
+    return payload
+
+
 @router.post("/register", response_model=Envelope[AuthSessionPayload], status_code=201)
 @inject
 async def register(
@@ -61,6 +70,7 @@ async def register(
     response: Response,
     use_case: RegisterUserUseCase = Depends(Provide[Container.register_user_use_case]),
     cookies: CookiePolicy = Depends(Provide[Container.cookie_policy]),
+    settings: Settings = Depends(Provide[Container.settings]),
     request_id: str = Depends(get_request_id),
 ) -> Envelope[AuthSessionPayload]:
     """Create an account, its wallet and an initial session."""
@@ -70,11 +80,11 @@ async def register(
             password=payload.password,
             display_name=payload.display_name,
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request, trusted_proxies=settings.proxy_hosts),
         )
     )
     cookies.set(response, session.refresh_token, max_age=session.refresh_expires_in)
-    return ok(AuthSessionPayload.model_validate(session), request_id=request_id)
+    return ok(_session_payload(session, cookies=cookies), request_id=request_id)
 
 
 @router.post("/login", response_model=Envelope[AuthSessionPayload])
@@ -85,6 +95,7 @@ async def login(
     response: Response,
     use_case: LoginUseCase = Depends(Provide[Container.login_use_case]),
     cookies: CookiePolicy = Depends(Provide[Container.cookie_policy]),
+    settings: Settings = Depends(Provide[Container.settings]),
     request_id: str = Depends(get_request_id),
 ) -> Envelope[AuthSessionPayload]:
     session = await use_case.execute(
@@ -92,11 +103,11 @@ async def login(
             email=payload.email,
             password=payload.password,
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request, trusted_proxies=settings.proxy_hosts),
         )
     )
     cookies.set(response, session.refresh_token, max_age=session.refresh_expires_in)
-    return ok(AuthSessionPayload.model_validate(session), request_id=request_id)
+    return ok(_session_payload(session, cookies=cookies), request_id=request_id)
 
 
 @router.post("/refresh", response_model=Envelope[AuthSessionPayload])
@@ -115,7 +126,7 @@ async def refresh(
         RefreshSessionCommand(refresh_token=token, user_agent=request.headers.get("User-Agent"))
     )
     cookies.set(response, session.refresh_token, max_age=session.refresh_expires_in)
-    return ok(AuthSessionPayload.model_validate(session), request_id=request_id)
+    return ok(_session_payload(session, cookies=cookies), request_id=request_id)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)

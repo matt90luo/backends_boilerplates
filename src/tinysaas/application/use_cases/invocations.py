@@ -9,8 +9,9 @@ Flow (two phase, compensating transaction):
 
 from __future__ import annotations
 
+import asyncio
 import base64
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from tinysaas.application.dto.commands import (
@@ -46,6 +47,8 @@ from tinysaas.domain.invocation.invocation import Invocation, InvocationStatus
 
 TASK_NAME = "tinysaas.execute_service_task"
 MAX_TASK_PAYLOAD_BYTES = 512 * 1024
+DEFAULT_MAX_SYNC_PAYLOAD_BYTES = 10 * 1024 * 1024
+DEFAULT_STALE_INVOCATION_SECONDS = 660
 _LOG_BODY_LIMIT = 64 * 1024
 _REQUEST_SNAPSHOT_LIMIT = 2_000
 
@@ -80,9 +83,11 @@ class InvocationSettlement:
     async def finish(self, *, invocation_id: UUID, result: ExecutionResult) -> Invocation:
         now = self._clock.now()
         async with self._uow_factory() as uow:
-            invocation = await uow.invocations.get(invocation_id)
+            invocation = await uow.invocations.get_for_update(invocation_id)
             if invocation is None:
                 raise InvocationNotFound("调用记录不存在")
+            if invocation.is_terminal:
+                return invocation
             wallet = await uow.wallets.get_for_update(invocation.user_id)
             if wallet is None:
                 raise UserNotFound("用户钱包不存在")
@@ -146,6 +151,7 @@ class ExecuteServiceUseCase:
         settlement: InvocationSettlement,
         clock: Clock,
         logger: AppLogger,
+        max_payload_bytes: int = DEFAULT_MAX_SYNC_PAYLOAD_BYTES,
     ) -> None:
         self._uow_factory = uow_factory
         self._credits = credits
@@ -153,10 +159,16 @@ class ExecuteServiceUseCase:
         self._settlement = settlement
         self._clock = clock
         self._logger = logger
+        self._max_payload_bytes = max_payload_bytes
 
     async def execute(self, command: ExecuteServiceCommand) -> ExecutionView:
         principal = command.principal
         now = self._clock.now()
+        if len(command.payload) > self._max_payload_bytes:
+            raise ValidationError(
+                f"请求体不能超过 {self._max_payload_bytes} 字节",
+                details={"field": "payload"},
+            )
         async with self._uow_factory() as uow:
             service = await self._load_service(uow, command.service_slug)
             AccessPolicy.ensure_can_invoke(principal, service)
@@ -165,11 +177,22 @@ class ExecuteServiceUseCase:
                     "该服务是异步服务，请调用 POST /services/{slug}/tasks",
                     details={"service_slug": service.slug, "exec_mode": service.exec_mode.value},
                 )
+            wallet = await uow.wallets.get_for_update(principal.user_id)
+            if wallet is None:
+                raise UserNotFound("用户钱包不存在")
             if command.idempotency_key:
                 existing = await uow.invocations.get_by_idempotency_key(
                     principal.user_id, command.idempotency_key
                 )
                 if existing is not None:
+                    if existing.service_slug != service.slug:
+                        raise IdempotencyConflict(
+                            "相同 Idempotency-Key 已用于其它服务",
+                            details={
+                                "invocation_id": str(existing.id),
+                                "service_slug": existing.service_slug,
+                            },
+                        )
                     if not existing.is_terminal:
                         raise IdempotencyConflict(
                             "相同 Idempotency-Key 的调用仍在进行中",
@@ -177,9 +200,6 @@ class ExecuteServiceUseCase:
                         )
                     return self._replay(existing)
             await self._check_quota(uow, principal, now=now)
-            wallet = await uow.wallets.get_for_update(principal.user_id)
-            if wallet is None:
-                raise UserNotFound("用户钱包不存在")
             invocation = Invocation.create_pending(
                 user_id=principal.user_id,
                 service=service,
@@ -195,12 +215,28 @@ class ExecuteServiceUseCase:
             await uow.ledger.add(entry)
             await uow.commit()
 
-        result = await self._executor.execute(
-            service=service,
-            payload=command.payload,
-            content_type=command.content_type,
-            headers=command.headers,
-        )
+        try:
+            result = await self._executor.execute(
+                service=service,
+                payload=command.payload,
+                content_type=command.content_type,
+                headers=command.headers,
+            )
+        except BaseException as error:
+            is_cancelled = isinstance(error, asyncio.CancelledError)
+            fallback = ExecutionResult(
+                ok=False,
+                status_code=None,
+                body=b"",
+                content_type="application/json",
+                latency_ms=0,
+                error_code="CALL_CANCELLED" if is_cancelled else "UPSTREAM_FAILED",
+                error_message="请求已取消，credit 已退回" if is_cancelled else str(error),
+            )
+            await asyncio.shield(
+                self._settlement.finish(invocation_id=invocation.id, result=fallback)
+            )
+            raise
         finished = await self._settlement.finish(invocation_id=invocation.id, result=result)
         if not result.ok:
             raise failure_error(result, finished)
@@ -284,11 +320,22 @@ class SubmitServiceTaskUseCase:
                     "该服务是同步服务，请调用 POST /services/{slug}/execute",
                     details={"service_slug": service.slug, "exec_mode": service.exec_mode.value},
                 )
+            wallet = await uow.wallets.get_for_update(principal.user_id)
+            if wallet is None:
+                raise UserNotFound("用户钱包不存在")
             if command.idempotency_key:
                 existing = await uow.invocations.get_by_idempotency_key(
                     principal.user_id, command.idempotency_key
                 )
                 if existing is not None:
+                    if existing.service_slug != service.slug:
+                        raise IdempotencyConflict(
+                            "相同 Idempotency-Key 已用于其它服务",
+                            details={
+                                "invocation_id": str(existing.id),
+                                "service_slug": existing.service_slug,
+                            },
+                        )
                     return TaskView(
                         task_id=existing.id,
                         service_slug=existing.service_slug,
@@ -303,9 +350,6 @@ class SubmitServiceTaskUseCase:
                     "今日调用额度已用完",
                     details={"used": used, "limit": principal.daily_quota},
                 )
-            wallet = await uow.wallets.get_for_update(principal.user_id)
-            if wallet is None:
-                raise UserNotFound("用户钱包不存在")
             invocation = Invocation.create_pending(
                 user_id=principal.user_id,
                 service=service,
@@ -420,11 +464,11 @@ class RunServiceTaskUseCase:
     ) -> InvocationView:
         now = self._clock.now()
         async with self._uow_factory() as uow:
-            invocation = await uow.invocations.get(invocation_id)
+            invocation = await uow.invocations.get_for_update(invocation_id)
             if invocation is None:
                 raise InvocationNotFound("调用记录不存在")
             if invocation.is_terminal:
-                return InvocationView.from_invocation(invocation)
+                return InvocationView.from_invocation(invocation, include_response=True)
             service = None
             if invocation.service_id is not None:
                 service = await uow.services.get(invocation.service_id)
@@ -449,11 +493,78 @@ class RunServiceTaskUseCase:
             await uow.invocations.update(invocation)
             await uow.commit()
 
-        result = await self._executor.execute(
-            service=service, payload=payload, content_type=content_type, headers={}
-        )
+        try:
+            result = await self._executor.execute(
+                service=service, payload=payload, content_type=content_type, headers={}
+            )
+        except BaseException as error:
+            is_cancelled = isinstance(error, asyncio.CancelledError)
+            fallback = ExecutionResult(
+                ok=False,
+                status_code=504 if is_cancelled else None,
+                body=b"",
+                content_type="application/json",
+                latency_ms=0,
+                error_code="UPSTREAM_TIMEOUT" if is_cancelled else "UPSTREAM_FAILED",
+                error_message="异步任务执行超时或被取消，credit 已退回"
+                if is_cancelled
+                else str(error),
+            )
+            await asyncio.shield(
+                self._settlement.finish(invocation_id=invocation.id, result=fallback)
+            )
+            raise
         finished = await self._settlement.finish(invocation_id=invocation.id, result=result)
-        return InvocationView.from_invocation(finished)
+        return InvocationView.from_invocation(finished, include_response=True)
+
+
+class ReapStaleInvocationsUseCase:
+    """Refund credits for invocations stuck in pending/queued/running past their deadline."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: UnitOfWorkFactory,
+        credits: CreditReservationService,
+        clock: Clock,
+        logger: AppLogger,
+        stale_after_seconds: int = DEFAULT_STALE_INVOCATION_SECONDS,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._credits = credits
+        self._clock = clock
+        self._logger = logger
+        self._stale_after_seconds = stale_after_seconds
+
+    async def execute(self, *, limit: int = 100) -> int:
+        now = self._clock.now()
+        cutoff = now - timedelta(seconds=self._stale_after_seconds)
+        async with self._uow_factory() as uow:
+            stale = await uow.invocations.list_stale_in_progress(before=cutoff, limit=limit)
+        reaped = 0
+        for item in stale:
+            async with self._uow_factory() as uow:
+                fresh = await uow.invocations.get_for_update(item.id)
+                if fresh is None or fresh.is_terminal:
+                    continue
+                wallet = await uow.wallets.get_for_update(fresh.user_id)
+                if wallet is None:
+                    continue
+                entry = self._credits.refund(
+                    wallet=wallet,
+                    invocation=fresh,
+                    error_code="INVOCATION_EXPIRED",
+                    error_message="调用超时未结算，系统已自动退回 credit",
+                    now=now,
+                )
+                await uow.invocations.update(fresh)
+                await uow.wallets.update(wallet)
+                await uow.ledger.add(entry)
+                await uow.commit()
+                reaped += 1
+        if reaped:
+            self._logger.warning("stale_invocations_reaped", count=reaped)
+        return reaped
 
 
 class GetTaskUseCase:
@@ -466,7 +577,7 @@ class GetTaskUseCase:
         if invocation is None:
             raise InvocationNotFound("任务不存在")
         AccessPolicy.ensure_can_view_invocation(principal, invocation.user_id)
-        return InvocationView.from_invocation(invocation)
+        return InvocationView.from_invocation(invocation, include_response=True)
 
 
 class ListMyInvocationsUseCase:
@@ -508,7 +619,7 @@ class GetInvocationUseCase:
         if invocation is None:
             raise InvocationNotFound("调用日志不存在")
         AccessPolicy.ensure_can_view_invocation(principal, invocation.user_id)
-        return InvocationView.from_invocation(invocation)
+        return InvocationView.from_invocation(invocation, include_response=True)
 
 
 class ListAllInvocationsUseCase:
